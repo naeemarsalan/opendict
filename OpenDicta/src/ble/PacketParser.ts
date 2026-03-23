@@ -210,12 +210,12 @@ export interface PreHandshakeChunkResponse {
 
 /**
  * Parse a pre-handshake RSA response (0xFE12).
- * Layout: [type(1), cmdId(2), subCmdId(2), totalChunks(1), chunkIndex(1), data...]
+ * Layout: [type(1), cmdId(2), subCmdId(2), chunkIndex(1), totalChunks(1), data...]
  */
 export function parsePreHandshakeResponse(data: Uint8Array): PreHandshakeChunkResponse {
   return {
-    totalChunks: data[5],
-    chunkIndex: data[6],
+    chunkIndex: data[5],
+    totalChunks: data[6],
     data: data.slice(7),
   };
 }
