@@ -23,4 +23,7 @@ RCT_EXTERN_METHOD(rsaDecrypt:(NSString *)ciphertextBase64
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(generateRSAKeyPair:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 @end

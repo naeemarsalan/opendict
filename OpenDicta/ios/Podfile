@@ -23,8 +23,10 @@ target 'OpenDicta' do
     :app_path => "#{Pod::Config.instance.installation_root}/.."
   )
 
-  # Open-source Opus codec (BSD license) for audio decoding
-  pod 'libopus', '~> 1.3'
+  # PLAUD SDK
+  pod 'PlaudDeviceBasicSDK', :path => './Frameworks'
+  pod 'PenBleSDK', :path => './Frameworks'
+  pod 'PenWiFiSDK', :path => './Frameworks'
 
   target 'OpenDictaTests' do
     inherit! :complete

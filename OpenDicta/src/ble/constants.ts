@@ -9,7 +9,9 @@ export const BATTERY_CHAR_UUID = '00002a19-0000-1000-8000-00805f9b34fb';
 export const CCCD_UUID = '00002902-0000-1000-8000-00805f9b34fb';
 
 // Manufacturer IDs found in BLE advertising data
-export const MANUFACTURER_CODES = [712, 880, 881, 882, 888];
+// BLE company IDs and PLAUD project codes found in advertising data
+// Company ID 93 (0x5D) is the BLE chip vendor; project codes are embedded in mfg data
+export const MANUFACTURER_CODES = [93, 712, 880, 881, 882, 888];
 
 // Command IDs — discovered byte values for each protocol command
 export const CMD = {

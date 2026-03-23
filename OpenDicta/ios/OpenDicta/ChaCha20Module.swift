@@ -66,6 +66,46 @@ class ChaCha20Module: NSObject {
     }
   }
 
+  /// Generate an RSA 2048-bit key pair. Returns { publicKeyPem, privateKeyPem }.
+  @objc func generateRSAKeyPair(
+    _ resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    let attributes: [CFString: Any] = [
+      kSecAttrKeyType: kSecAttrKeyTypeRSA,
+      kSecAttrKeySizeInBits: 2048,
+    ]
+
+    var error: Unmanaged<CFError>?
+    guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
+      reject("RSA_ERROR", "Key generation failed: \(error?.takeRetainedValue().localizedDescription ?? "unknown")", nil)
+      return
+    }
+
+    guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
+      reject("RSA_ERROR", "Failed to extract public key", nil)
+      return
+    }
+
+    guard let privData = SecKeyCopyExternalRepresentation(privateKey, &error) as Data? else {
+      reject("RSA_ERROR", "Failed to export private key", nil)
+      return
+    }
+    guard let pubData = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
+      reject("RSA_ERROR", "Failed to export public key", nil)
+      return
+    }
+
+    let privPem = "-----BEGIN RSA PRIVATE KEY-----\n" +
+      privData.base64EncodedString(options: .lineLength76Characters) +
+      "\n-----END RSA PRIVATE KEY-----"
+    let pubPem = "-----BEGIN PUBLIC KEY-----\n" +
+      pubData.base64EncodedString(options: .lineLength76Characters) +
+      "\n-----END PUBLIC KEY-----"
+
+    resolve(["publicKeyPem": pubPem, "privateKeyPem": privPem])
+  }
+
   /// RSA decrypt using the Security framework.
   @objc func rsaDecrypt(
     _ ciphertextBase64: String,

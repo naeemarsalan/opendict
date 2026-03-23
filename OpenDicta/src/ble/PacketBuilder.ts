@@ -66,7 +66,13 @@ export function buildHandshakePacket(
 ): Uint8Array {
   const tokenLength = portVersion >= 9 ? 32 : 16;
   const tokenBytes = zeroPadString(bindToken, tokenLength);
-  const payload = concatBuffers(tokenBytes, MTU_INDICATOR, new Uint8Array([portVersion & 0xff]));
+  // Spec order: MTU indicator + [portVersion if >= 3] + token
+  const parts: Uint8Array[] = [MTU_INDICATOR];
+  if (portVersion >= 3) {
+    parts.push(new Uint8Array([portVersion & 0xff]));
+  }
+  parts.push(tokenBytes);
+  const payload = concatBuffers(...parts);
   return buildCommandPacket(CMD.HANDSHAKE, payload);
 }
 
@@ -82,7 +88,13 @@ export function buildTwoHandshakePacket(
   const tokenLength = portVersion >= 9 ? 32 : 16;
   const tokenBytes = zeroPadString(bindToken, tokenLength);
   const ssnBytes = zeroPadString(ssn, 8);
-  const payload = concatBuffers(tokenBytes, MTU_INDICATOR, new Uint8Array([portVersion & 0xff]), ssnBytes);
+  // Spec order: MTU indicator + portVersion + token + SSN
+  const payload = concatBuffers(
+    MTU_INDICATOR,
+    new Uint8Array([portVersion & 0xff]),
+    tokenBytes,
+    ssnBytes,
+  );
   return buildCommandPacket(CMD.HANDSHAKE, payload);
 }
 

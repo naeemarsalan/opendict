@@ -64,33 +64,49 @@ class PlaudBleManagerImpl {
 
     if (bytes.length < 4) return null;
 
-    // Manufacturer ID is first 2 bytes (little-endian)
-    const manufacturerId = bytes[0] | (bytes[1] << 8);
-    if (!MANUFACTURER_CODES.includes(manufacturerId)) return null;
+    // BLE company ID is first 2 bytes (little-endian)
+    const companyId = bytes[0] | (bytes[1] << 8);
 
-    // Extract port version and serial number from remaining bytes
-    const portVersion = bytes.length > 2 ? bytes[2] : 0;
+    // Manufacturer-specific data starts after company ID (index 2+)
+    // Project code is at bytes[3-4] LE in the raw data (offset 1-2 in mfg-specific)
+    const projectCode = bytes.length > 4 ? (bytes[3] | (bytes[4] << 8)) : companyId;
 
-    // Serial number from advertising data (varies by device model)
+    // Check if company ID OR project code matches known PLAUD codes
+    if (!MANUFACTURER_CODES.includes(companyId) && !MANUFACTURER_CODES.includes(projectCode)) {
+      return null;
+    }
+
+    // Port version offset depends on model:
+    // Note Pro (881) and 888: byte offset 20 in raw data (18 in mfg-specific)
+    // Other models: byte offset 17 in raw data (15 in mfg-specific)
+    let portVersion = 0;
+    if (projectCode === 881 || projectCode === 888) {
+      portVersion = bytes.length > 20 ? bytes[20] : 0;
+    } else {
+      portVersion = bytes.length > 17 ? bytes[17] : 0;
+    }
+
+    console.log(
+      `[BLE DEBUG] Ad parse: companyId=${companyId} projectCode=${projectCode} portVersion=${portVersion} rawLen=${bytes.length}`,
+    );
+
+    // Serial number from advertising data
+    // For Note Pro (881): bytes 11-18 as uppercase hex string (e.g. "8810B30251258773")
+    // Bytes 8-9 are flags, byte 10 is length (0x08), bytes 11-18 are SN
     let serialNumber = '';
-    if (bytes.length > 4) {
-      const decoder = new TextDecoder('ascii');
-      const snBytes = bytes.slice(3);
-      // Find null terminator or end
-      let end = 0;
-      while (end < snBytes.length && snBytes[end] !== 0 && snBytes[end] >= 0x20) {
-        end++;
-      }
-      serialNumber = decoder.decode(snBytes.slice(0, end));
+    if (bytes.length >= 19) {
+      serialNumber = Array.from(bytes.slice(11, 19))
+        .map(b => b.toString(16).padStart(2, '0').toUpperCase())
+        .join('');
     }
 
     return {
       id: device.id,
-      name: device.name || device.localName || `PLAUD-${manufacturerId}`,
+      name: device.name || device.localName || `PLAUD-${projectCode}`,
       rssi: device.rssi ?? -100,
       macAddress: device.id, // On iOS, device.id is a UUID (not MAC)
       serialNumber,
-      projectCode: manufacturerId,
+      projectCode,
       portVersion,
     };
   }
@@ -119,6 +135,11 @@ class PlaudBleManagerImpl {
           return;
         }
         if (!device) return;
+
+        // DEBUG: Log ALL discovered devices to diagnose scanning issues
+        console.log(
+          `[BLE DEBUG] Found: name=${device.name || device.localName || '(none)'} id=${device.id} rssi=${device.rssi} mfgData=${device.manufacturerData || '(none)'} serviceUUIDs=${JSON.stringify(device.serviceUUIDs)}`,
+        );
 
         const plaudDevice = this.parseAdvertisement(device);
         if (plaudDevice) {

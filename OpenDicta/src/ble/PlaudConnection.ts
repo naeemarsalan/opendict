@@ -96,21 +96,78 @@ export class PlaudConnection {
   async enableNotifications(): Promise<void> {
     this.emitState('enabling_notifications');
 
-    // Subscribe to the main notify characteristic
+    // Subscribe to the main notify characteristic (0x1910 service)
+    console.log(`[BLE DEBUG] Subscribing to notifications on ${PLAUD_SERVICE_UUID} / ${NOTIFY_CHAR_UUID}`);
     this.notifySub = this.device.monitorCharacteristicForService(
       PLAUD_SERVICE_UUID,
       NOTIFY_CHAR_UUID,
       (error, characteristic) => {
         if (error) {
-          console.warn('Notification error:', error.message);
+          console.warn('Notification error (2bb0):', error.message);
           return;
         }
         if (!characteristic?.value) return;
-
         const data = Buffer.from(characteristic.value, 'base64');
+        console.log(`[BLE DEBUG] <<< 2bb0 notify ${data.length}b`);
         this.handleNotification(new Uint8Array(data));
       },
     );
+
+    // Also subscribe to the 000002fd service notify chars (Note Pro uses these)
+    const FD_SERVICE = '000002fd-3c17-d293-8e48-14fe2e4da212';
+    const FD_NOTIFY = '0000fd04-0000-1000-8000-00805f9b34fb';
+    const FD_COMBO = '0000fd05-0000-1000-8000-00805f9b34fb';
+    try {
+      this.device.monitorCharacteristicForService(
+        FD_SERVICE, FD_NOTIFY,
+        (error, characteristic) => {
+          if (error) { console.warn('Notification error (fd04):', error.message); return; }
+          if (!characteristic?.value) return;
+          const data = Buffer.from(characteristic.value, 'base64');
+          const hex = Array.from(new Uint8Array(data).slice(0, 20)).map(b => b.toString(16).padStart(2, '0')).join(' ');
+          console.log(`[BLE DEBUG] <<< fd04 notify ${data.length}b: ${hex}...`);
+          this.handleNotification(new Uint8Array(data));
+        },
+      );
+      console.log('[BLE DEBUG] Subscribed to fd04');
+    } catch (e: any) {
+      console.warn('[BLE DEBUG] fd04 subscribe failed:', e.message);
+    }
+    try {
+      this.device.monitorCharacteristicForService(
+        FD_SERVICE, FD_COMBO,
+        (error, characteristic) => {
+          if (error) { console.warn('Notification error (fd05):', error.message); return; }
+          if (!characteristic?.value) return;
+          const data = Buffer.from(characteristic.value, 'base64');
+          const hex = Array.from(new Uint8Array(data).slice(0, 20)).map(b => b.toString(16).padStart(2, '0')).join(' ');
+          console.log(`[BLE DEBUG] <<< fd05 notify ${data.length}b: ${hex}...`);
+          this.handleNotification(new Uint8Array(data));
+        },
+      );
+      console.log('[BLE DEBUG] Subscribed to fd05');
+    } catch (e: any) {
+      console.warn('[BLE DEBUG] fd05 subscribe failed:', e.message);
+    }
+
+    // Also subscribe to indicate char on 0x1910
+    try {
+      this.device.monitorCharacteristicForService(
+        PLAUD_SERVICE_UUID,
+        '0000b004-0000-1000-8000-00805f9b34fb',
+        (error, characteristic) => {
+          if (error) { console.warn('Indicate error (b004):', error.message); return; }
+          if (!characteristic?.value) return;
+          const data = Buffer.from(characteristic.value, 'base64');
+          const hex = Array.from(new Uint8Array(data).slice(0, 20)).map(b => b.toString(16).padStart(2, '0')).join(' ');
+          console.log(`[BLE DEBUG] <<< b004 indicate ${data.length}b: ${hex}...`);
+          this.handleNotification(new Uint8Array(data));
+        },
+      );
+      console.log('[BLE DEBUG] Subscribed to b004');
+    } catch (e: any) {
+      console.warn('[BLE DEBUG] b004 subscribe failed:', e.message);
+    }
 
     // Subscribe to battery characteristic
     try {
@@ -135,16 +192,25 @@ export class PlaudConnection {
    * Handle incoming notification data from the device.
    */
   private handleNotification(data: Uint8Array): void {
-    // If encryption is active, decrypt first
+    // Log ALL incoming notifications for debugging
+    const hex = Array.from(data.slice(0, Math.min(data.length, 30)))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join(' ');
+    console.log(`[BLE DEBUG] <<< Notify ${data.length} bytes: ${hex}${data.length > 30 ? '...' : ''}`);
+
+    // If encryption is active, decrypt first (async)
     if (this.crypto) {
-      try {
-        data = this.crypto.decrypt(data);
-      } catch (err) {
-        console.warn('Decryption error:', err);
-        return;
-      }
+      this.crypto.decrypt(data).then(
+        decrypted => this.processNotification(decrypted),
+        err => console.warn('Decryption error:', err),
+      );
+      return;
     }
 
+    this.processNotification(data);
+  }
+
+  private processNotification(data: Uint8Array): void {
     const packetType = parsePacketType(data);
 
     if (packetType === PACKET_TYPE.FILE_DATA) {
@@ -172,15 +238,47 @@ export class PlaudConnection {
   async writeCommand(packet: Uint8Array): Promise<void> {
     let dataToSend = packet;
     if (this.crypto) {
-      dataToSend = this.crypto.encrypt(packet);
+      dataToSend = await this.crypto.encrypt(packet);
     }
 
     const base64Data = Buffer.from(dataToSend).toString('base64');
-    await this.device.writeCharacteristicWithResponseForService(
+    const hex = Array.from(dataToSend).map(b => b.toString(16).padStart(2, '0')).join(' ');
+    console.log(`[BLE DEBUG] >>> Writing ${dataToSend.length} bytes: ${hex}`);
+
+    await this.device.writeCharacteristicWithoutResponseForService(
       PLAUD_SERVICE_UUID,
       WRITE_CHAR_UUID,
       base64Data,
     );
+    console.log('[BLE DEBUG] >>> Write completed');
+  }
+
+  /**
+   * Wait for a command response without sending anything.
+   * Used when the command was already sent (e.g. pre-handshake chunks).
+   */
+  async waitForResponse(
+    cmdId: number,
+    timeoutMs: number = 10000,
+  ): Promise<Uint8Array> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.commandQueue.delete(cmdId);
+        reject(new Error(`Wait for 0x${cmdId.toString(16)} timed out`));
+      }, timeoutMs);
+
+      this.commandQueue.set(cmdId, {
+        resolve: (data: Uint8Array) => {
+          clearTimeout(timer);
+          resolve(data);
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+        streaming: false,
+      });
+    });
   }
 
   /**

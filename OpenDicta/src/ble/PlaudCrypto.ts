@@ -2,7 +2,8 @@
 // Uses ChaCha20-Poly1305 via a native iOS module (Apple CryptoKit)
 // and RSA via a native module. No code from the APK is used.
 
-import {NativeModules} from 'react-native';
+import forge from 'node-forge';
+import {chacha20poly1305} from '@noble/ciphers/chacha';
 import {CMD, CHUNK_SIZE} from './constants';
 import {
   buildPreHandshakeChunk,
@@ -14,8 +15,6 @@ import {
 } from './PacketBuilder';
 import {parsePreHandshakeResponse} from './PacketParser';
 import type {PlaudConnection} from './PlaudConnection';
-
-const {ChaCha20Module} = NativeModules;
 
 interface SessionKeys {
   key: Uint8Array;   // 32 bytes
@@ -38,7 +37,11 @@ export class PlaudCrypto {
     rsaPublicKeyPem: string,
     rsaPrivateKeyPem: string,
   ): Promise<void> {
-    // Step 1: Send SN signature in 100-byte chunks
+    // Register to wait for response BEFORE sending anything
+    const responsePromise = connection.waitForResponse(CMD.PRE_HANDSHAKE_CNF, 15000);
+
+    // Step 1: Send SN signature in 100-byte chunks (cmd 0xFE10)
+    console.log('[PreHS] Sending SN signature...');
     const snBytes = base64ToBytes(snSignatureBase64);
     const snChunks = splitIntoChunks(snBytes, CHUNK_SIZE);
 
@@ -52,8 +55,12 @@ export class PlaudCrypto {
       await connection.writeCommand(packet);
     }
 
-    // Step 2: Send RSA public key in 100-byte chunks
-    const pubKeyBytes = new TextEncoder().encode(rsaPublicKeyPem);
+    // Step 2: Send RSA public key IMMEDIATELY (no waiting for intermediate confirmation)
+    console.log('[PreHS] Sending RSA public key...');
+    const pubKeyBytes = new Uint8Array(rsaPublicKeyPem.length);
+    for (let i = 0; i < rsaPublicKeyPem.length; i++) {
+      pubKeyBytes[i] = rsaPublicKeyPem.charCodeAt(i);
+    }
     const pubKeyChunks = splitIntoChunks(pubKeyBytes, CHUNK_SIZE);
 
     for (let i = 0; i < pubKeyChunks.length; i++) {
@@ -66,46 +73,10 @@ export class PlaudCrypto {
       await connection.writeCommand(packet);
     }
 
-    // Step 3: Receive encrypted session keys from device
-    // The device responds with chunks containing RSA-encrypted key material.
-    // We collect all chunks, reassemble, and RSA-decrypt.
-    const responseChunks: Map<number, Uint8Array> = new Map();
-    let totalExpected = -1;
-
-    // Register a temporary handler for pre-handshake confirmation responses
-    const keyMaterial = await new Promise<Uint8Array>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error('Pre-handshake key exchange timed out'));
-      }, 15000);
-
-      connection.setFileDataHandler(data => {
-        try {
-          const parsed = parsePreHandshakeResponse(data);
-          totalExpected = parsed.totalChunks;
-          responseChunks.set(parsed.chunkIndex, parsed.data);
-
-          if (responseChunks.size >= totalExpected) {
-            clearTimeout(timeout);
-            // Reassemble in order
-            const ordered: Uint8Array[] = [];
-            for (let i = 0; i < totalExpected; i++) {
-              const chunk = responseChunks.get(i);
-              if (!chunk) {
-                reject(new Error(`Missing pre-handshake chunk ${i}`));
-                return;
-              }
-              ordered.push(chunk);
-            }
-            resolve(concatBuffers(...ordered));
-          }
-        } catch (err) {
-          clearTimeout(timeout);
-          reject(err);
-        }
-      });
-    });
-
-    connection.setFileDataHandler(null);
+    // Step 3: Wait for response (encrypted session keys)
+    console.log('[PreHS] Waiting for response...');
+    const keyMaterial = await responsePromise;
+    console.log(`[PreHS] Got response: ${keyMaterial.length} bytes`);
 
     // Step 4: RSA decrypt the key material
     const decrypted = await this.rsaDecrypt(keyMaterial, rsaPrivateKeyPem);
@@ -127,7 +98,7 @@ export class PlaudCrypto {
       const verificationBytes = decrypted.slice(56);
       try {
         const verifyResult = await this.chacha20Decrypt(verificationBytes);
-        const verifyStr = new TextDecoder().decode(verifyResult);
+        const verifyStr = Array.from(verifyResult).map(b => String.fromCharCode(b)).join('');
         if (!verifyStr.includes('PLAUD.AI')) {
           console.warn('Pre-handshake verification string mismatch');
         }
@@ -144,7 +115,7 @@ export class PlaudCrypto {
    * Encrypt a command packet for transmission.
    * Prepends 4-byte LE sequence counter, then ChaCha20-Poly1305 seals it.
    */
-  encrypt(plaintext: Uint8Array): Uint8Array {
+  async encrypt(plaintext: Uint8Array): Promise<Uint8Array> {
     if (!this.keys) return plaintext;
 
     this.sendCounter++;
@@ -152,17 +123,17 @@ export class PlaudCrypto {
     writeUint32LE(counterBytes, 0, this.sendCounter);
 
     const toEncrypt = concatBuffers(counterBytes, plaintext);
-    return this.chacha20EncryptSync(toEncrypt);
+    return this.chacha20Encrypt(toEncrypt);
   }
 
   /**
    * Decrypt an incoming packet.
    * ChaCha20-Poly1305 opens it, verifies sequence counter, returns inner payload.
    */
-  decrypt(ciphertext: Uint8Array): Uint8Array {
+  async decrypt(ciphertext: Uint8Array): Promise<Uint8Array> {
     if (!this.keys) return ciphertext;
 
-    const decrypted = this.chacha20DecryptSync(ciphertext);
+    const decrypted = await this.chacha20Decrypt(ciphertext);
 
     // Verify and strip sequence counter
     const counter =
@@ -180,77 +151,43 @@ export class PlaudCrypto {
   }
 
   /**
-   * ChaCha20-Poly1305 encrypt using native module.
+   * ChaCha20-Poly1305 encrypt using @noble/ciphers (pure JS).
    */
-  private chacha20EncryptSync(plaintext: Uint8Array): Uint8Array {
-    if (!this.keys || !ChaCha20Module) {
+  private async chacha20Encrypt(plaintext: Uint8Array): Promise<Uint8Array> {
+    if (!this.keys) {
       throw new Error('Encryption not available');
     }
 
-    // This will be called asynchronously in practice via the native bridge
-    // For synchronous path, we buffer and the native module handles it
-    const result = ChaCha20Module.encryptSync(
-      bytesToBase64(plaintext),
-      bytesToBase64(this.keys.key),
-      bytesToBase64(this.keys.nonce),
-      bytesToBase64(this.keys.ad),
-    );
-
-    return base64ToBytes(result);
+    const cipher = chacha20poly1305(this.keys.key, this.keys.nonce, this.keys.ad);
+    return cipher.encrypt(plaintext);
   }
 
   /**
-   * ChaCha20-Poly1305 decrypt using native module.
-   */
-  private chacha20DecryptSync(ciphertext: Uint8Array): Uint8Array {
-    if (!this.keys || !ChaCha20Module) {
-      throw new Error('Decryption not available');
-    }
-
-    const result = ChaCha20Module.decryptSync(
-      bytesToBase64(ciphertext),
-      bytesToBase64(this.keys.key),
-      bytesToBase64(this.keys.nonce),
-      bytesToBase64(this.keys.ad),
-    );
-
-    return base64ToBytes(result);
-  }
-
-  /**
-   * ChaCha20-Poly1305 decrypt (async version).
+   * ChaCha20-Poly1305 decrypt using @noble/ciphers (pure JS).
    */
   private async chacha20Decrypt(ciphertext: Uint8Array): Promise<Uint8Array> {
-    if (!this.keys || !ChaCha20Module) {
+    if (!this.keys) {
       throw new Error('Decryption not available');
     }
 
-    const result = await ChaCha20Module.decrypt(
-      bytesToBase64(ciphertext),
-      bytesToBase64(this.keys.key),
-      bytesToBase64(this.keys.nonce),
-      bytesToBase64(this.keys.ad),
-    );
-
-    return base64ToBytes(result);
+    const cipher = chacha20poly1305(this.keys.key, this.keys.nonce, this.keys.ad);
+    return cipher.decrypt(ciphertext);
   }
 
   /**
-   * RSA decrypt using native module.
+   * RSA decrypt using node-forge (pure JS).
    */
   private async rsaDecrypt(
     data: Uint8Array,
     privateKeyPem: string,
   ): Promise<Uint8Array> {
-    if (!ChaCha20Module?.rsaDecrypt) {
-      throw new Error('RSA decryption not available');
+    const privateKey = forge.pki.privateKeyFromPem(privateKeyPem);
+    const encrypted = forge.util.binary.raw.encode(data);
+    const decrypted = privateKey.decrypt(encrypted, 'RSAES-PKCS1-V1_5');
+    const bytes = new Uint8Array(decrypted.length);
+    for (let i = 0; i < decrypted.length; i++) {
+      bytes[i] = decrypted.charCodeAt(i);
     }
-
-    const result = await ChaCha20Module.rsaDecrypt(
-      bytesToBase64(data),
-      privateKeyPem,
-    );
-
-    return base64ToBytes(result);
+    return bytes;
   }
 }
