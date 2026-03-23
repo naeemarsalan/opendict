@@ -221,12 +221,16 @@ export class PlaudConnection {
 
     if (packetType === PACKET_TYPE.COMMAND) {
       const cmdId = parseCommandId(data);
+      console.log(`[BLE DEBUG] Command response: 0x${cmdId.toString(16)}, waiting for: ${Array.from(this.commandQueue.keys()).map(k => '0x' + k.toString(16)).join(', ')}`);
       const handler = this.commandQueue.get(cmdId);
       if (handler) {
+        console.log(`[BLE DEBUG] Found handler for cmd 0x${cmdId.toString(16)}`);
         if (!handler.streaming) {
           this.commandQueue.delete(cmdId);
         }
         handler.resolve(data);
+      } else {
+        console.log(`[BLE DEBUG] No handler for cmd 0x${cmdId.toString(16)}`);
       }
     }
   }
@@ -326,6 +330,7 @@ export class PlaudConnection {
     snSignature?: string,
     rsaPublicKey?: string,
     rsaPrivateKey?: string,
+    projectCode?: number,
   ): Promise<HandshakeResponse> {
     this.portVersion = portVersion;
 
@@ -336,11 +341,14 @@ export class PlaudConnection {
     if (portVersion >= 20 && snSignature && rsaPublicKey && rsaPrivateKey) {
       this.emitState('pre_handshake');
       this.crypto = new PlaudCrypto();
+      // Note Pro devices (project 881/888) use alternate opcode 0xFE20
+      const isNotePro = projectCode === 881 || projectCode === 888;
       await this.crypto.performPreHandshake(
         this,
         snSignature,
         rsaPublicKey,
         rsaPrivateKey,
+        isNotePro,
       );
     }
 

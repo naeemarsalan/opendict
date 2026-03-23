@@ -30,24 +30,31 @@ export class PlaudCrypto {
   /**
    * Perform the v20+ pre-handshake: send SN signature and RSA public key,
    * receive and decrypt session keys.
+   * 
+   * @param isNotePro - If true, use alternate opcode 0xFE20 (for project 881/888 devices)
    */
   async performPreHandshake(
     connection: PlaudConnection,
     snSignatureBase64: string,
     rsaPublicKeyPem: string,
     rsaPrivateKeyPem: string,
+    isNotePro: boolean = false,
   ): Promise<void> {
+    // Use alternate opcode for Note Pro devices
+    const preHandshakeCmd = isNotePro ? CMD.PRE_HANDSHAKE_NEW : CMD.PRE_HANDSHAKE;
+    console.log(`[PreHS] Using opcode 0x${preHandshakeCmd.toString(16)} for ${isNotePro ? 'Note Pro' : 'standard'} device`);
+    
     // Register to wait for response BEFORE sending anything
     const responsePromise = connection.waitForResponse(CMD.PRE_HANDSHAKE_CNF, 15000);
 
-    // Step 1: Send SN signature in 100-byte chunks (cmd 0xFE10)
+    // Step 1: Send SN signature in 100-byte chunks
     console.log('[PreHS] Sending SN signature...');
     const snBytes = base64ToBytes(snSignatureBase64);
     const snChunks = splitIntoChunks(snBytes, CHUNK_SIZE);
 
     for (let i = 0; i < snChunks.length; i++) {
       const packet = buildPreHandshakeChunk(
-        CMD.PRE_HANDSHAKE,
+        preHandshakeCmd,
         snChunks.length,
         i,
         snChunks[i],
@@ -55,7 +62,11 @@ export class PlaudCrypto {
       await connection.writeCommand(packet);
     }
 
-    // Step 2: Send RSA public key IMMEDIATELY (no waiting for intermediate confirmation)
+    // Step 2: Small delay before sending RSA public key (device may need processing time)
+    console.log('[PreHS] Waiting 100ms before RSA public key...');
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    // Step 3: Send RSA public key
     console.log('[PreHS] Sending RSA public key...');
     const pubKeyBytes = new Uint8Array(rsaPublicKeyPem.length);
     for (let i = 0; i < rsaPublicKeyPem.length; i++) {
@@ -73,7 +84,7 @@ export class PlaudCrypto {
       await connection.writeCommand(packet);
     }
 
-    // Step 3: Wait for response (encrypted session keys)
+    // Step 4: Wait for response (encrypted session keys)
     console.log('[PreHS] Waiting for response...');
     const keyMaterial = await responsePromise;
     console.log(`[PreHS] Got response: ${keyMaterial.length} bytes`);

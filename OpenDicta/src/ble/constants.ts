@@ -31,6 +31,7 @@ export const CMD = {
   SYNC_FILE_HEAD: 0x1c,
   SYNC_FILE_TAIL: 0x1d,
   PRE_HANDSHAKE: 0xfe10,
+  PRE_HANDSHAKE_NEW: 0xfe20,  // Note Pro uses alternate opcode
   PRE_HANDSHAKE_CNF: 0xfe11,
   SEND_RSA_PUBKEY: 0xfe12,
 } as const;

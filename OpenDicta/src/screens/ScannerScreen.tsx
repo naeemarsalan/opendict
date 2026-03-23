@@ -136,6 +136,7 @@ export function ScannerScreen({navigation}: Props) {
           snSignature,
           rsaPublicKey,
           rsaPrivateKey,
+          scanned.projectCode,
         );
         console.log('[BLE] Handshake complete:', JSON.stringify(hsResponse));
       } catch (error: any) {
