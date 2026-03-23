@@ -14,11 +14,12 @@
 2. [BLE GATT Service & Characteristic UUIDs](#2-ble-gatt-service--characteristic-uuids)
 3. [Packet Structure](#3-packet-structure)
 4. [Command ID Registry](#4-command-id-registry)
-5. [Handshake & Authentication Sequence](#5-handshake--authentication-sequence)
-6. [File Transfer Protocol](#6-file-transfer-protocol)
-7. [Encryption Layer (v20+ Devices)](#7-encryption-layer-v20-devices)
-8. [State Machine Pseudocode](#8-state-machine-pseudocode)
-9. [Appendix: Device Identification](#9-appendix-device-identification)
+5. [Device Onboarding & QR Code Pairing](#5-device-onboarding--qr-code-pairing)
+6. [Handshake & Authentication Sequence](#6-handshake--authentication-sequence)
+7. [File Transfer Protocol](#7-file-transfer-protocol)
+8. [Encryption Layer (v20+ Devices)](#8-encryption-layer-v20-devices)
+9. [State Machine Pseudocode](#9-state-machine-pseudocode)
+10. [Appendix: Device Identification](#10-appendix-device-identification)
 
 ---
 
@@ -190,11 +191,85 @@ Commands 8, 11, 19, 20, 26, 28, 35, 50, 52, 61, and 143 are **streaming commands
 
 ---
 
-## 5. Handshake & Authentication Sequence
+## 5. Device Onboarding & QR Code Pairing
+
+After a factory reset, the PLAUD Note displays a QR code on its screen. This QR code is the entry point for the entire onboarding flow — without it, pairing cannot proceed.
+
+### 5.1 QR Code Contents
+
+The QR code encodes (at minimum) two values consumed by the Flutter app via the `mobile_scanner` plugin (Google ML Kit):
+
+| Field | Description |
+|-------|-------------|
+| **`sn`** | Device serial number — used to match the device during BLE scan |
+| **`token`** | Bind token — the shared secret that authenticates the BLE handshake |
+
+The bind token is the critical pairing credential. It is passed directly into the HandshakeReq command (Section 6) as the authentication field. If the token is empty or missing, the handshake fails immediately with `UUID_IS_EMPTY`.
+
+### 5.2 Onboarding Sequence
+
+```
+User scans QR code on device screen
+        │
+        ▼
+App extracts {sn, token} from QR payload
+        │
+        ▼
+App initiates BLE scan for nearby PLAUD devices
+  (filters by manufacturer data / project codes)
+        │
+        ▼
+App matches discovered BleDevice by serial number
+  (device advertises as "PLAUD" + last 4 chars of SN)
+        │
+        ▼
+App calls connectDevice(sn, token, isForceClear)
+        │
+        ▼
+BLE Agent connects GATT → discovers services → enables notifications
+        │
+        ▼
+Handshake begins (see Section 6)
+  - bind token from QR is sent in HandshakeReq
+  - device validates token and responds
+        │
+        ▼
+On success: time sync → device is CONNECTED
+```
+
+### 5.3 Key Implementation Details
+
+**Flutter → Native bridge:** The Flutter layer calls `action/connectDevice` via a MethodChannel, passing `{sn: String, token: String, isForceClear: Boolean}`. The native `FlutterDeviceManager.connectBle()` method (`FlutterDeviceManager.java:4222`) looks up the `BleDevice` by serial number from the scan results, then calls `BleAgent.O()` to initiate the connection with a 30-second connection timeout and 60-second handshake timeout.
+
+**Device matching:** The app maintains a `bleDeviceList` populated during BLE scanning. It iterates this list matching `bleDevice.i()` (serial number) against the QR-provided `sn`. If no match is found, the connection fails with error `-2` ("can not find this sn").
+
+**Token size:** The bind token is zero-padded or truncated to exactly **16 bytes** (firmware portVersion < 9) or **32 bytes** (portVersion >= 9) before being placed in the HandshakeReq packet.
+
+**No cloud registration at pair time:** The initial BLE pairing is entirely local — no HTTP API calls are made during the GATT handshake. Cloud sync (account binding, firmware updates, transcription) happens after the device reaches CONNECTED state.
+
+### 5.4 De-pairing / Factory Reset
+
+The app can de-pair via `action/depairDevice`, which calls `BleAgent.Y()` with an optional `clearStorage` flag. This sends a depair command over BLE, after which the device resets its binding state and returns to the unpaired state (displaying the QR code again).
+
+### 5.5 Implications for Local-Only Operation
+
+To pair with a PLAUD Note without the official app:
+
+1. **Scan the QR code** — extract `sn` and `token` (format TBD; likely a URL or JSON payload).
+2. **BLE scan** — filter for PLAUD manufacturer data, match by serial number.
+3. **GATT connect** — standard BLE connection to service `0x1910`.
+4. **Send HandshakeReq** — command ID 1 with the QR-provided token as the bind secret.
+5. **For firmware >= 20** — the RSA pre-handshake (Section 8) adds a significant complication: the `snSignature` must be obtained from PLAUD's cloud API (`POST /device/sn-sign`) — it cannot be generated locally. The `userRSAPublicKey`/`userRSAPrivateKey` are generated locally, but the SN signature is the server-signed trust anchor. See Section 8.2 for bypass options.
+
+The bind token acts as a pre-shared key baked into the device at manufacture. It does not appear to rotate or expire — the same QR code works after repeated resets.
+
+---
+
+## 6. Handshake & Authentication Sequence
 
 The handshake is a multi-phase process. The exact flow depends on `portVersion`.
 
-### 5.1 Legacy Handshake (portVersion < 20)
+### 6.1 Legacy Handshake (portVersion < 20)
 
 #### Phase 1: GATT Connect + Service Discovery
 
@@ -269,7 +344,7 @@ This is retried up to 3 times on failure. If it fails, the connection is dropped
 
 After time sync, the device is fully connected. The client proceeds to query battery, file lists, etc.
 
-### 5.2 Encrypted Handshake (portVersion >= 20)
+### 6.2 Encrypted Handshake (portVersion >= 20)
 
 Devices with `portVersion >= 20` add an RSA + ChaCha20-Poly1305 key exchange before the legacy handshake.
 
@@ -339,9 +414,9 @@ Bytes N+9–M:  Hash Data          (variable)
 
 ---
 
-## 6. File Transfer Protocol
+## 7. File Transfer Protocol
 
-### 6.1 Listing Files
+### 7.1 Listing Files
 
 **Command ID 10** (`GetFileList`), payload:
 
@@ -352,7 +427,7 @@ Byte 3:      File Type          (uint8) — recording type filter
 
 The response contains file metadata (session IDs, sizes).
 
-### 6.2 Preparing a File Download
+### 7.2 Preparing a File Download
 
 **Command ID 20** (`FileSyncPrepare`), payload:
 
@@ -364,7 +439,7 @@ Byte 4:      File Index          (uint8)
 
 Response provides the `sessionId` and `fileSize` for the requested file.
 
-### 6.3 Starting File Transfer
+### 7.3 Starting File Transfer
 
 **Command ID 28** (`SyncFileHead`), payload:
 
@@ -382,7 +457,7 @@ Byte 3:      Status             (uint8) — 0 = OK, >0 = error
 
 If status is 0, the device begins streaming file data as **Type 0x02 packets** on the Notify characteristic.
 
-### 6.4 Receiving File Data
+### 7.4 Receiving File Data
 
 Data arrives as a stream of Type 0x02 notification packets. The client must:
 
@@ -395,7 +470,7 @@ Data arrives as a stream of Type 0x02 notification packets. The client must:
    - Device resumes from that offset.
 5. **Handle EMPTY_PACKAGE:** Offset = `0x0000FFFF` signals error or end. Status code byte indicates reason.
 
-### 6.5 Stopping File Transfer
+### 7.5 Stopping File Transfer
 
 **Command ID 22** (`FileSyncStop`), payload:
 
@@ -405,7 +480,7 @@ Bytes 3–6:   Session ID        (uint32, LE)
 Byte 7:      Reason             (uint8) — stop reason code
 ```
 
-### 6.6 Audio Data Format
+### 7.6 Audio Data Format
 
 - **Raw audio packet size:** `audioChannel * 80` bytes (default: 80 bytes for mono)
 - **Frame ratio:** Every 20 bytes of compressed data corresponds to 80 bytes of audio frames
@@ -420,7 +495,7 @@ The `BleFile` class provides conversion functions:
 
 ---
 
-## 7. Encryption Layer (v20+ Devices)
+## 8. Encryption Layer (v20+ Devices)
 
 ### Algorithm
 
@@ -450,20 +525,126 @@ When receiving (device → client):
 
 ### Key Exchange (RSA)
 
-- Client stores a per-user RSA key pair (`userRSAPublicKey`, `userRSAPrivateKey`).
-- Device stores per-device SN signature (`snSignature`).
-- These are provisioned during initial cloud-based pairing.
+- Client generates a per-user RSA key pair (`userRSAPublicKey`, `userRSAPrivateKey`) locally using PointyCastle's `RSAKeyGenerator` with `FortunaRandom` CSPRNG. These are stored as `user_key` (with `new_user_key`/`old_user_key` for rotation).
+- The **SN signature** (`snSignature`) is obtained from PLAUD's cloud API at `POST https://api.plaud.ai/device/sn-sign` — see Section 8.2.
+- The APK bundles an `app_private.pem` / `app_public.pem` key pair (in `packages/plaud_flutter_common/assets/audio/`). These are **not** the per-user keys — they are a shared app-level key pair, likely used for E2EE cloud encryption (not for the BLE pre-handshake).
+
+### 8.2 SN Signature Provisioning (Cloud API — the Blocker)
+
+The SN signature is the **critical server-side artifact** required for portVersion >= 20 devices. The device firmware trusts signatures produced by PLAUD's server-side private key — a key that is NOT included in the APK.
+
+#### Flow
+
+```
+1. User creates account / logs in
+   POST /auth/authorize → access_token
+
+2. App scans QR code → extracts {sn, token}
+
+3. App binds device to account
+   POST /device/bind  (with sn, token, auth header)
+   → RspDeviceBindDataEntity
+
+4. App requests SN signature from server        ← THE BLOCKER
+   POST /device/sn-sign  (with device_sn, public_key_base64)
+   → E2eeSignEntity { data: E2eeSignData { signature: "base64..." } }
+
+5. App generates per-user RSA key pair locally
+   RSAKeyGenerator + FortunaRandom → {userRSAPublicKey, userRSAPrivateKey}
+
+6. App pushes keys to BLE agent via Flutter MethodChannel:
+   action/sendGlobalData {key: "snSignature", value: <from step 4>}
+   action/sendGlobalData {key: "userRSAPublicKey", value: <PEM string>}
+   action/sendGlobalData {key: "userRSAPrivateKey", value: <PEM string>}
+
+7. BLE pre-handshake proceeds (Section 6.2, Phase 2.5)
+```
+
+#### API Details
+
+| Endpoint | Method | Auth | Purpose |
+|----------|--------|------|---------|
+| `/auth/authorize` | POST | None | Login, returns access_token |
+| `/device/bind` | POST | Bearer token | Bind device SN to account |
+| `/device/bind-token` | POST | Bearer token | Get/validate bind token |
+| `/device/sn-sign` | POST | Bearer token | **Sign device SN** — returns signature |
+| `/device/apply-token` | POST | Bearer token | Apply device token |
+| `/device/unbind` | POST | Bearer token | Unbind device |
+
+**Base URL:** `https://api.plaud.ai` (production)
+**Dev/staging endpoints also exist:** `api-dev.plaud.ai`, `api-staging-apne1.plaud.ai`, `api-test.plaud.ai`
+
+#### What the Device Verifies
+
+The device firmware contains a **server-side RSA public key** (baked into firmware, NOT the `app_public.pem` from the APK). During pre-handshake:
+
+1. Client sends the SN signature (from `/device/sn-sign`) in 100-byte chunks
+2. Device verifies the signature against its built-in public key
+3. Only if valid → device accepts the RSA public key exchange and proceeds
+
+**This is the fundamental trust anchor:** PLAUD's server signs the SN with a private key only they hold, and the device firmware verifies with the matching public key.
+
+#### Bundled Keys (NOT for BLE handshake)
+
+The APK bundles these RSA keys as Flutter assets (hidden in plain sight under `assets/audio/`):
+
+```
+packages/plaud_flutter_common/assets/audio/app_private.pem  (1703 bytes, PKCS8)
+packages/plaud_flutter_common/assets/audio/app_public.pem   (450 bytes)
+```
+
+These are loaded via `getRSAPrivateKeyFromAssets` / `getRSAPublicKeyFromAssets` and appear to be used for **E2EE cloud encryption** (end-to-end encrypted file storage), not for BLE device authentication. The E2EE system has its own API endpoints (`/auth/...`) and PIN-based key management.
+
+### 8.3 Bypass Options for Local-Only Operation
+
+#### Option A: Intercept the SN Signature (Most Practical)
+
+1. Install PLAUD app on a phone with mitmproxy/Frida SSL pinning bypass
+2. Create a PLAUD account and pair the device normally
+3. Capture the `POST /device/sn-sign` response — extract the `signature` field
+4. The signature is tied to the device SN, not the user account — it should be reusable
+
+#### Option B: Downgrade portVersion (Untested)
+
+The handshake path branches at `l3.java:1956`:
+```java
+if (this.f36731t.f() >= 20) {  // portVersion from advertisement
+    z5();   // RSA pre-handshake path
+} else {
+    j3();   // Legacy path — no SN signature needed
+}
+```
+
+The `portVersion` comes from the BLE advertisement data (byte 18 for project codes 888/881). If the device could be tricked into advertising a lower portVersion, or if the client simply ignores the advertised version and sends a legacy HandshakeReq directly, it *might* fall through to the legacy path. However, the device firmware likely enforces this server-side too — sending a legacy handshake to a v20+ device will probably be rejected.
+
+#### Option C: Extract Signature from Paired Phone
+
+If the device was previously paired with the official app, the `snSignature` may be cached in the app's local storage (SharedPreferences, Hive box, or SQLite). On a rooted Android device:
+```
+/data/data/ai.plaud.android.plaud/shared_prefs/
+/data/data/ai.plaud.android.plaud/app_flutter/
+```
+
+#### Option D: Firmware Analysis
+
+Extract the server's RSA public key from the device firmware to understand the signature scheme. If it's a standard RSA-SHA256 signature over the SN string, and the server's public key is known, the verification can be studied — though forging a valid signature without the server's private key remains infeasible.
 
 ---
 
-## 8. State Machine Pseudocode
+## 9. State Machine Pseudocode
 
 ```
 === PLAUD BLE Client State Machine ===
 
+STATE: QR_SCAN
+    qr_data = scan_qr_code(device_screen)
+    sn = qr_data.sn                    // device serial number
+    bind_token = qr_data.token         // pairing secret
+    → STATE: IDLE
+
 STATE: IDLE
     scan_for_devices(manufacturer_code in [712, 880, 881, 882, 888])
-    on device_found:
+    on device_found WHERE device.serial_number == sn:
         → STATE: CONNECTING
 
 STATE: CONNECTING
@@ -532,7 +713,7 @@ STATE: PRE_HANDSHAKE  [portVersion >= 20 only]
             → STATE: HANDSHAKE
 
 STATE: HANDSHAKE
-    bind_token = get_stored_bind_token()  // 16 or 32 hex chars
+    bind_token = get_bind_token()         // from QR code, 16 or 32 hex chars
     IF bind_token is empty:
         → FAIL(UUID_IS_EMPTY)
 
@@ -643,17 +824,33 @@ STATE: CONNECTED
 
 ---
 
-## 9. Appendix: Device Identification
+## 10. Appendix: Device Identification
 
 ### Project Codes (from Manufacturer Data)
 
-| Code | Device |
-|------|--------|
-| 712 | iZYREC |
-| 880 | PLAUD (original) |
-| 881 | PLAUD (v2) |
-| 882 | Plaud (variant) |
-| 888 | PLAUD NOTE |
+| Code | Device | BLE Name Prefix |
+|------|--------|-----------------|
+| 712 | iZYREC | `iZYREC` / `IzyRec` (version-dependent) |
+| 880 | PLAUD NotePin | `PLAUD` |
+| 881 | Plaud Note Pro | `PLAUD` (portVersion < 20) / `Plaud` (portVersion >= 20) |
+| 882 | Plaud NotePin S | `Plaud` |
+| 888 | Plaud Note | `PLAUD` |
+
+### Model-Specific Protocol Differences
+
+In this APK version, **all PLAUD models (880/881/882/888) share the same GATT service (`0x1910`) and the same handshake/file-transfer protocol.** No alternate service UUIDs (e.g., `0x02FD`) or alternate characteristics were found. The differences between models are minor:
+
+| Aspect | Note (888) | Note Pro (881) | NotePin (880) / NotePin S (882) |
+|--------|-----------|----------------|--------------------------------|
+| Advertisement portVersion offset | byte 18 | byte 18 | byte 15 |
+| OTA buffer size | 80 bytes | 160 bytes | 80 bytes |
+| GATT Service UUID | `0x1910` | `0x1910` | `0x1910` |
+| Handshake protocol | Same | Same | Same |
+
+**Source references:**
+- Advertisement parsing: `yi/l.java:347` — project codes 888 and 881 read portVersion from `bArr[18]`, others from `bArr[15]`
+- OTA buffer: `yi/i.java:252,696` — flag `f37883x` is `false` for 881, selecting 160-byte buffers
+- Device naming: `yi/l.java:159–167` and `BleDevice.java:158–178`
 
 ### BLE Device Advertisement Fields
 
@@ -663,13 +860,28 @@ BleDevice{
     name='%s',           // Display name
     macAddress='%s',     // BLE MAC
     rssi=%d,             // Signal strength
-    manufacturerCode=%d, // Manufacturer ID
-    projectCode=%d,      // 712/880/881/882/888
+    manufacturerCode=%d, // Manufacturer ID (from ScanRecord.getManufacturerSpecificData keyAt(0))
+    projectCode=%d,      // 712/880/881/882/888 (from first 3 chars of serial or manufacturer data)
     versionName='%s',    // Firmware version string (e.g., "V0022")
     serialNumber='%s',   // Full serial number
-    bindInfo=%d,         // Pairing state
+    bindInfo=%d,         // Pairing state (-1 = unknown, read from last adv byte if present)
     portVersion=%d       // Protocol version (critical for handshake path)
 }
+```
+
+### Manufacturer Data Layout
+
+The `manufacturerSpecificData` byte array from the BLE advertisement is parsed as:
+
+```
+Byte 0:         Length prefix (N)
+Bytes 1–N:      Project code (uint16 LE if N=2, read as readInt(N*8,...))
+Byte N+1:       Version type length
+Byte N+2:       Version type char (e.g., 'V')
+Bytes N+3...:   Version number (uint, variable width)
+                Serial number length + serial number bytes
+                portVersion (at offset 18 for codes 888/881, offset 15 for others)
+Last 2 bytes:   [flag=0x01][bindInfo] (if present)
 ```
 
 ### BLE Scan Settings
@@ -681,14 +893,16 @@ BleDevice{
 
 ## Key Observations for Interoperability
 
-1. **Bind Token is the critical secret.** Without a valid bind token (originally provisioned by the cloud API), the handshake will be rejected. For local-only operation, this token must be obtained during initial setup or generated according to the device's expected format.
+1. **Bind Token comes from the QR code.** After a factory reset, the device displays a QR code containing the serial number and bind token. This token is the sole authentication secret for the BLE handshake — no cloud API call is needed at pair time. The token appears to be baked into the device at manufacture and does not rotate across resets.
 
-2. **portVersion branching is everywhere.** The protocol has significant differences between firmware versions. A compatible client must detect `portVersion` from the advertisement data and follow the correct code path.
+2. **Onboarding is fully local.** The initial BLE pairing (QR scan → GATT connect → handshake) involves no HTTP calls. Cloud services (account sync, transcription, firmware updates) are only contacted after the device reaches CONNECTED state.
 
-3. **The native library `libtnt_ble_utils.so`** handles CRC calculation (`tntGetCrc`, `tntGetFileCrc`) and integer packing. These are straightforward little-endian operations that can be reimplemented.
+3. **portVersion branching is everywhere.** The protocol has significant differences between firmware versions. A compatible client must detect `portVersion` from the advertisement data and follow the correct code path.
 
-4. **Audio is Opus-encoded.** Files downloaded from the device are Opus audio frames (80 bytes per frame per channel, 20 bytes compressed). Standard Opus decoders can process this.
+4. **The native library `libtnt_ble_utils.so`** handles CRC calculation (`tntGetCrc`, `tntGetFileCrc`) and integer packing. These are straightforward little-endian operations that can be reimplemented.
 
-5. **Encryption keys are per-session.** They are negotiated fresh each connection via RSA key exchange. The RSA keys themselves are provisioned once during cloud pairing.
+5. **Audio is Opus-encoded.** Files downloaded from the device are Opus audio frames (80 bytes per frame per channel, 20 bytes compressed). Standard Opus decoders can process this.
 
-6. **No proprietary transport framing.** The protocol sits directly on standard BLE GATT. Any BLE stack (BlueZ, CoreBluetooth, Web Bluetooth) can implement this.
+6. **Encryption keys are per-session, but the SN signature requires PLAUD's cloud.** Session keys (ChaCha20) are negotiated fresh each connection. The per-user RSA key pair is generated locally. However, the **SN signature** — required for portVersion >= 20 pre-handshake — must be obtained from `POST https://api.plaud.ai/device/sn-sign`, which signs the device serial number with a server-side private key that the device firmware trusts. This is the primary blocker for fully offline operation.
+
+7. **No proprietary transport framing.** The protocol sits directly on standard BLE GATT. Any BLE stack (BlueZ, CoreBluetooth, Web Bluetooth) can implement this.
