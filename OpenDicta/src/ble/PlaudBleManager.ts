@@ -1,0 +1,184 @@
+// Original BLE scanning and connection orchestrator.
+// Uses react-native-ble-plx to interact with CoreBluetooth.
+
+import {BleManager, Device, State} from 'react-native-ble-plx';
+import {PLAUD_SERVICE_UUID, MANUFACTURER_CODES} from './constants';
+import {PlaudConnection} from './PlaudConnection';
+import {requestBlePermissions} from '../utils/permissions';
+
+export interface ScannedPlaudDevice {
+  id: string;
+  name: string;
+  rssi: number;
+  macAddress: string;
+  serialNumber: string;
+  projectCode: number;
+  portVersion: number;
+}
+
+class PlaudBleManagerImpl {
+  private bleManager: BleManager;
+  private connection: PlaudConnection | null = null;
+  private isScanning = false;
+
+  constructor() {
+    this.bleManager = new BleManager();
+  }
+
+  /**
+   * Wait for BLE to be powered on.
+   */
+  private async waitForPoweredOn(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const sub = this.bleManager.onStateChange(state => {
+        if (state === State.PoweredOn) {
+          sub.remove();
+          resolve();
+        } else if (state === State.Unauthorized || state === State.Unsupported) {
+          sub.remove();
+          reject(new Error(`BLE not available: ${state}`));
+        }
+      }, true);
+    });
+  }
+
+  /**
+   * Parse manufacturer data from advertisement to identify PLAUD devices.
+   * Returns device info if it's a recognized PLAUD device, null otherwise.
+   */
+  private parseAdvertisement(device: Device): ScannedPlaudDevice | null {
+    const manufacturerData = device.manufacturerData;
+    if (!manufacturerData) return null;
+
+    // Decode base64 manufacturer data
+    let bytes: Uint8Array;
+    try {
+      const raw = atob(manufacturerData);
+      bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) {
+        bytes[i] = raw.charCodeAt(i);
+      }
+    } catch {
+      return null;
+    }
+
+    if (bytes.length < 4) return null;
+
+    // Manufacturer ID is first 2 bytes (little-endian)
+    const manufacturerId = bytes[0] | (bytes[1] << 8);
+    if (!MANUFACTURER_CODES.includes(manufacturerId)) return null;
+
+    // Extract port version and serial number from remaining bytes
+    const portVersion = bytes.length > 2 ? bytes[2] : 0;
+
+    // Serial number from advertising data (varies by device model)
+    let serialNumber = '';
+    if (bytes.length > 4) {
+      const decoder = new TextDecoder('ascii');
+      const snBytes = bytes.slice(3);
+      // Find null terminator or end
+      let end = 0;
+      while (end < snBytes.length && snBytes[end] !== 0 && snBytes[end] >= 0x20) {
+        end++;
+      }
+      serialNumber = decoder.decode(snBytes.slice(0, end));
+    }
+
+    return {
+      id: device.id,
+      name: device.name || device.localName || `PLAUD-${manufacturerId}`,
+      rssi: device.rssi ?? -100,
+      macAddress: device.id, // On iOS, device.id is a UUID (not MAC)
+      serialNumber,
+      projectCode: manufacturerId,
+      portVersion,
+    };
+  }
+
+  /**
+   * Scan for PLAUD BLE devices.
+   */
+  async startScan(
+    onDeviceFound: (device: ScannedPlaudDevice) => void,
+  ): Promise<void> {
+    await requestBlePermissions();
+    await this.waitForPoweredOn();
+
+    if (this.isScanning) {
+      this.bleManager.stopDeviceScan();
+    }
+
+    this.isScanning = true;
+
+    this.bleManager.startDeviceScan(
+      null, // scan all services, filter by manufacturer data
+      {allowDuplicates: false},
+      (error, device) => {
+        if (error) {
+          console.warn('Scan error:', error.message);
+          return;
+        }
+        if (!device) return;
+
+        const plaudDevice = this.parseAdvertisement(device);
+        if (plaudDevice) {
+          onDeviceFound(plaudDevice);
+        }
+      },
+    );
+  }
+
+  /**
+   * Stop scanning.
+   */
+  stopScan(): void {
+    if (this.isScanning) {
+      this.bleManager.stopDeviceScan();
+      this.isScanning = false;
+    }
+  }
+
+  /**
+   * Connect to a specific device and return a PlaudConnection for protocol operations.
+   */
+  async connect(deviceId: string): Promise<PlaudConnection> {
+    await this.waitForPoweredOn();
+
+    const device = await this.bleManager.connectToDevice(deviceId, {
+      requestMTU: 512,
+      timeout: 30000,
+    });
+
+    await device.discoverAllServicesAndCharacteristics();
+
+    this.connection = new PlaudConnection(this.bleManager, device);
+    return this.connection;
+  }
+
+  /**
+   * Disconnect the currently connected device.
+   */
+  async disconnect(): Promise<void> {
+    if (this.connection) {
+      await this.connection.disconnect();
+      this.connection = null;
+    }
+  }
+
+  /**
+   * Get the current active connection, if any.
+   */
+  getConnection(): PlaudConnection | null {
+    return this.connection;
+  }
+
+  /**
+   * Destroy the BLE manager (call on app shutdown).
+   */
+  destroy(): void {
+    this.stopScan();
+    this.bleManager.destroy();
+  }
+}
+
+export const PlaudBleManager = new PlaudBleManagerImpl();
