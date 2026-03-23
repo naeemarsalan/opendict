@@ -221,7 +221,11 @@ export class PlaudConnection {
 
     if (packetType === PACKET_TYPE.COMMAND) {
       const cmdId = parseCommandId(data);
-      console.log(`[BLE DEBUG] Command response: 0x${cmdId.toString(16)}, waiting for: ${Array.from(this.commandQueue.keys()).map(k => '0x' + k.toString(16)).join(', ')}`);
+      // Route pre-handshake RSA response (0xFE12) to fileDataHandler if set
+      if (cmdId === CMD.SEND_RSA_PUBKEY && this.fileDataHandler) {
+        this.fileDataHandler(data);
+        return;
+      }
       const handler = this.commandQueue.get(cmdId);
       if (handler) {
         console.log(`[BLE DEBUG] Found handler for cmd 0x${cmdId.toString(16)}`);

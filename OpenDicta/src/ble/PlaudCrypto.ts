@@ -62,16 +62,45 @@ export class PlaudCrypto {
       await connection.writeCommand(packet);
     }
 
-    // Step 2: Small delay before sending RSA public key (device may need processing time)
-    console.log('[PreHS] Waiting 100ms before RSA public key...');
-    await new Promise(resolve => setTimeout(resolve, 100));
+    // Step 2: Set up response handler BEFORE sending RSA key
+    // The device responds immediately with encrypted session keys
+    const responseChunks: Map<number, Uint8Array> = new Map();
+    let totalExpected = -1;
 
-    // Step 3: Send RSA public key
-    console.log('[PreHS] Sending RSA public key...');
-    const pubKeyBytes = new Uint8Array(rsaPublicKeyPem.length);
-    for (let i = 0; i < rsaPublicKeyPem.length; i++) {
-      pubKeyBytes[i] = rsaPublicKeyPem.charCodeAt(i);
-    }
+    const keyMaterialPromise = new Promise<Uint8Array>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        reject(new Error('Pre-handshake key exchange timed out'));
+      }, 15000);
+
+      connection.setFileDataHandler(data => {
+        try {
+          const parsed = parsePreHandshakeResponse(data);
+          totalExpected = parsed.totalChunks;
+          responseChunks.set(parsed.chunkIndex, parsed.data);
+
+          if (responseChunks.size >= totalExpected) {
+            clearTimeout(timeout);
+            // Reassemble in order
+            const ordered: Uint8Array[] = [];
+            for (let i = 0; i < totalExpected; i++) {
+              const chunk = responseChunks.get(i);
+              if (!chunk) {
+                reject(new Error(`Missing pre-handshake chunk ${i}`));
+                return;
+              }
+              ordered.push(chunk);
+            }
+            resolve(concatBuffers(...ordered));
+          }
+        } catch (err) {
+          clearTimeout(timeout);
+          reject(err);
+        }
+      });
+    });
+
+    // Step 3: Send RSA public key in 100-byte chunks
+    const pubKeyBytes = new TextEncoder().encode(rsaPublicKeyPem);
     const pubKeyChunks = splitIntoChunks(pubKeyBytes, CHUNK_SIZE);
 
     for (let i = 0; i < pubKeyChunks.length; i++) {
@@ -84,10 +113,9 @@ export class PlaudCrypto {
       await connection.writeCommand(packet);
     }
 
-    // Step 4: Wait for response (encrypted session keys)
-    console.log('[PreHS] Waiting for response...');
-    const keyMaterial = await responsePromise;
-    console.log(`[PreHS] Got response: ${keyMaterial.length} bytes`);
+    // Step 4: Wait for encrypted session keys from device
+    const keyMaterial = await keyMaterialPromise;
+    connection.setFileDataHandler(null);
 
     // Step 4: RSA decrypt the key material
     const decrypted = await this.rsaDecrypt(keyMaterial, rsaPrivateKeyPem);
