@@ -1,0 +1,5 @@
+# Binary APK - too large for git
+*.apk
+
+# Decompiled source - reproducible from APK via jadx
+decompiled/
