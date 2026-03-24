@@ -7,11 +7,16 @@ import {
   TouchableOpacity,
   StyleSheet,
   SafeAreaView,
+  Alert,
 } from 'react-native';
 import type {NativeStackScreenProps} from '@react-navigation/native-stack';
 import type {RootStackParamList} from '../navigation/RootNavigator';
 import {theme} from '../theme/theme';
 import {useSettingsStore} from '../store/useSettingsStore';
+import {useDeviceStore} from '../store/useDeviceStore';
+import {ConnectionManager} from '../ble/ConnectionManager';
+import {PlaudBleManager} from '../ble/PlaudBleManager';
+import {PlaudAPI} from '../plaud-sdk/PlaudAPI';
 import {PromptEditor} from '../components/PromptEditor';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Settings'>;
@@ -90,10 +95,90 @@ export function SettingsScreen({navigation}: Props) {
             placeholder="System prompt for generating summaries..."
           />
 
+          <Text style={[styles.sectionTitle, {marginTop: theme.spacing.xl}]}>
+            DEVICE
+          </Text>
+
+          <TouchableOpacity
+            style={styles.dangerButton}
+            onPress={() => {
+              Alert.alert(
+                'Clear BLE Cache',
+                'This clears cached RSA keys, SN signature, and forces a full re-pair on next connect.',
+                [
+                  {text: 'Cancel', style: 'cancel'},
+                  {
+                    text: 'Clear',
+                    style: 'destructive',
+                    onPress: async () => {
+                      ConnectionManager.clearCache();
+                      await PlaudBleManager.disconnect();
+                      useDeviceStore.getState().setConnectionState('disconnected');
+                      Alert.alert('Cleared', 'BLE cache cleared. Reconnect will do a full handshake.');
+                    },
+                  },
+                ],
+              );
+            }}>
+            <Text style={styles.dangerText}>Clear BLE Cache</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.dangerButton}
+            onPress={() => {
+              Alert.alert(
+                'Forget Device',
+                'This removes the paired device and all cached credentials. You will need to scan and pair again.',
+                [
+                  {text: 'Cancel', style: 'cancel'},
+                  {
+                    text: 'Forget',
+                    style: 'destructive',
+                    onPress: async () => {
+                      ConnectionManager.clearCache();
+                      await PlaudBleManager.disconnect();
+                      const store = useDeviceStore.getState();
+                      if (store.connectedDevice) {
+                        store.removePairedDevice(store.connectedDevice.id);
+                      }
+                      store.setConnectedDevice(null);
+                      store.setConnectionState('disconnected');
+                      Alert.alert('Done', 'Device forgotten. Also forget it in iOS Bluetooth settings for a clean re-pair.');
+                    },
+                  },
+                ],
+              );
+            }}>
+            <Text style={styles.dangerText}>Forget Device</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.dangerButton}
+            onPress={() => {
+              Alert.alert(
+                'Logout PLAUD',
+                'Clears your PLAUD API token. You will need to re-enter it.',
+                [
+                  {text: 'Cancel', style: 'cancel'},
+                  {
+                    text: 'Logout',
+                    style: 'destructive',
+                    onPress: async () => {
+                      await PlaudAPI.logout();
+                      ConnectionManager.clearCache();
+                      Alert.alert('Logged out', 'PLAUD token cleared.');
+                    },
+                  },
+                ],
+              );
+            }}>
+            <Text style={styles.dangerText}>Logout PLAUD Account</Text>
+          </TouchableOpacity>
+
           <TouchableOpacity
             style={styles.resetButton}
             onPress={settings.resetSettings}>
-            <Text style={styles.resetText}>Reset to Defaults</Text>
+            <Text style={styles.resetText}>Reset AI Settings to Defaults</Text>
           </TouchableOpacity>
         </ScrollView>
       </View>
@@ -153,17 +238,31 @@ const styles = StyleSheet.create({
     padding: theme.spacing.md,
     marginBottom: theme.spacing.md,
   },
-  resetButton: {
+  dangerButton: {
     backgroundColor: theme.colors.surface,
     borderRadius: theme.borderRadius.sm,
     borderWidth: 1,
     borderColor: theme.colors.danger,
     paddingVertical: theme.spacing.md,
     alignItems: 'center',
+    marginBottom: theme.spacing.md,
+  },
+  dangerText: {
+    color: theme.colors.danger,
+    fontSize: theme.fontSize.md,
+    fontWeight: '600',
+  },
+  resetButton: {
+    backgroundColor: theme.colors.surface,
+    borderRadius: theme.borderRadius.sm,
+    borderWidth: 1,
+    borderColor: theme.colors.textTertiary,
+    paddingVertical: theme.spacing.md,
+    alignItems: 'center',
     marginVertical: theme.spacing.xl,
   },
   resetText: {
-    color: theme.colors.danger,
+    color: theme.colors.textSecondary,
     fontSize: theme.fontSize.md,
     fontWeight: '600',
   },

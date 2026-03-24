@@ -27,6 +27,10 @@ export class PlaudCrypto {
   private sendCounter = 0;
   private receiveCounter = 0;
 
+  get isReady(): boolean {
+    return this.keys !== null;
+  }
+
   /**
    * Perform the v20+ pre-handshake: send SN signature and RSA public key,
    * receive and decrypt session keys.
@@ -42,12 +46,11 @@ export class PlaudCrypto {
   ): Promise<void> {
     // Use alternate opcode for Note Pro devices
     const preHandshakeCmd = isNotePro ? CMD.PRE_HANDSHAKE_NEW : CMD.PRE_HANDSHAKE;
-    console.log(`[PreHS] Using opcode 0x${preHandshakeCmd.toString(16)} for ${isNotePro ? 'Note Pro' : 'standard'} device`);
-    
-    // Register to wait for response BEFORE sending anything
-    const responsePromise = connection.waitForResponse(CMD.PRE_HANDSHAKE_CNF, 15000);
+    console.log(`[PreHS] Using opcode 0x${preHandshakeCmd.toString(16)}`);
 
-    // Step 1: Send SN signature in 100-byte chunks
+    // Step 1: Register for 0xFE11 confirmation, then send SN signature
+    const confirmPromise = connection.waitForResponse(CMD.PRE_HANDSHAKE_CNF, 10000);
+
     console.log('[PreHS] Sending SN signature...');
     const snBytes = base64ToBytes(snSignatureBase64);
     const snChunks = splitIntoChunks(snBytes, CHUNK_SIZE);
@@ -62,9 +65,13 @@ export class PlaudCrypto {
       await connection.writeCommand(packet);
     }
 
-    // Step 2: Set up response handler BEFORE sending RSA key
-    // The device responds immediately with encrypted session keys
-    const responseChunks: Map<number, Uint8Array> = new Map();
+    // Step 2: Wait for 0xFE11 — device says "send me the RSA public key"
+    console.log('[PreHS] Waiting for 0xFE11...');
+    const confirmData = await confirmPromise;
+    console.log(`[PreHS] Got 0xFE11 (${confirmData.length} bytes)`);
+
+    // Step 3: Collect 0xFE12 response chunks, then send RSA public key
+    const rsaResponseChunks: Map<number, Uint8Array> = new Map();
     let totalExpected = -1;
 
     const keyMaterialPromise = new Promise<Uint8Array>((resolve, reject) => {
@@ -72,35 +79,46 @@ export class PlaudCrypto {
         reject(new Error('Pre-handshake key exchange timed out'));
       }, 15000);
 
-      connection.setFileDataHandler(data => {
-        try {
-          const parsed = parsePreHandshakeResponse(data);
-          totalExpected = parsed.totalChunks;
-          responseChunks.set(parsed.chunkIndex, parsed.data);
+      // 0xFE12 responses come as notifications — handle via command queue streaming
+      const origHandler = connection.commandQueue;
+      connection.commandQueue.set(CMD.SEND_RSA_PUBKEY, {
+        resolve: (data: Uint8Array) => {
+          // Response format: bytes[0-1]=opcode, byte[2]=totalPackets, byte[3]=chunkIndex, bytes[4+]=data
+          const total = data[2];
+          const idx = data[3];
+          const payload = data.slice(4);
+          console.log(`[PreHS] Got 0xFE12 chunk ${idx}/${total} (${payload.length} bytes)`);
+          rsaResponseChunks.set(idx, payload);
+          totalExpected = total;
 
-          if (responseChunks.size >= totalExpected) {
+          if (rsaResponseChunks.size >= totalExpected) {
             clearTimeout(timeout);
-            // Reassemble in order
+            connection.commandQueue.delete(CMD.SEND_RSA_PUBKEY);
             const ordered: Uint8Array[] = [];
-            for (let i = 0; i < totalExpected; i++) {
-              const chunk = responseChunks.get(i);
+            for (let j = 0; j < totalExpected; j++) {
+              const chunk = rsaResponseChunks.get(j);
               if (!chunk) {
-                reject(new Error(`Missing pre-handshake chunk ${i}`));
+                reject(new Error(`Missing chunk ${j}`));
                 return;
               }
               ordered.push(chunk);
             }
             resolve(concatBuffers(...ordered));
           }
-        } catch (err) {
+        },
+        reject: (err: Error) => {
           clearTimeout(timeout);
           reject(err);
-        }
+        },
+        streaming: true, // Keep handler active for multiple chunks
       });
     });
 
-    // Step 3: Send RSA public key in 100-byte chunks
-    const pubKeyBytes = new TextEncoder().encode(rsaPublicKeyPem);
+    console.log('[PreHS] Sending RSA public key...');
+    const pubKeyBytes = new Uint8Array(rsaPublicKeyPem.length);
+    for (let i = 0; i < rsaPublicKeyPem.length; i++) {
+      pubKeyBytes[i] = rsaPublicKeyPem.charCodeAt(i);
+    }
     const pubKeyChunks = splitIntoChunks(pubKeyBytes, CHUNK_SIZE);
 
     for (let i = 0; i < pubKeyChunks.length; i++) {
@@ -113,17 +131,20 @@ export class PlaudCrypto {
       await connection.writeCommand(packet);
     }
 
-    // Step 4: Wait for encrypted session keys from device
+    // Step 4: Wait for all 0xFE12 response chunks (encrypted session keys)
+    console.log('[PreHS] Waiting for session keys...');
     const keyMaterial = await keyMaterialPromise;
-    connection.setFileDataHandler(null);
+    console.log(`[PreHS] Got ${keyMaterial.length} bytes of key material`);
 
     // Step 4: RSA decrypt the key material
+    console.log(`[PreHS] RSA decrypting ${keyMaterial.length} bytes...`);
     const decrypted = await this.rsaDecrypt(keyMaterial, rsaPrivateKeyPem);
+    console.log(`[PreHS] RSA decrypted: ${decrypted.length} bytes`);
 
     // Step 5: Extract session keys
     // Layout: key(32), nonce(12), AD(12), verification payload
     if (decrypted.length < 56) {
-      throw new Error('Decrypted key material too short');
+      throw new Error(`Decrypted key material too short: ${decrypted.length} bytes`);
     }
 
     this.keys = {
@@ -132,21 +153,33 @@ export class PlaudCrypto {
       ad: decrypted.slice(44, 56),
     };
 
+    const keyHex = Array.from(this.keys.key.slice(0, 8)).map(b => b.toString(16).padStart(2, '0')).join('');
+    const nonceHex = Array.from(this.keys.nonce).map(b => b.toString(16).padStart(2, '0')).join('');
+    const adHex = Array.from(this.keys.ad).map(b => b.toString(16).padStart(2, '0')).join('');
+    console.log(`[PreHS] Key(first 8): ${keyHex}, Nonce: ${nonceHex}, AD: ${adHex}`);
+
     // Step 6: Verify by checking for "PLAUD.AI" in the remaining bytes
     if (decrypted.length > 56) {
       const verificationBytes = decrypted.slice(56);
+      console.log(`[PreHS] Verification ciphertext: ${verificationBytes.length} bytes`);
       try {
         const verifyResult = await this.chacha20Decrypt(verificationBytes);
         const verifyStr = Array.from(verifyResult).map(b => String.fromCharCode(b)).join('');
+        console.log(`[PreHS] Verification result: "${verifyStr}"`);
         if (!verifyStr.includes('PLAUD.AI')) {
-          console.warn('Pre-handshake verification string mismatch');
+          console.error('[PreHS] VERIFICATION FAILED - keys may be wrong!');
+        } else {
+          console.log('[PreHS] Verification PASSED - keys are correct');
         }
-      } catch {
-        console.warn('Pre-handshake verification decryption failed');
+      } catch (err: any) {
+        console.error(`[PreHS] Verification decrypt FAILED: ${err.message}`);
       }
+    } else {
+      console.warn('[PreHS] No verification payload in decrypted data');
     }
 
-    this.sendCounter = 0;
+    // Counter starts at 1 (matches decompiled r4.java: H=1, then H++ before first use → first packet counter=2)
+    this.sendCounter = 1;
     this.receiveCounter = 0;
   }
 
@@ -161,7 +194,11 @@ export class PlaudCrypto {
     const counterBytes = new Uint8Array(4);
     writeUint32LE(counterBytes, 0, this.sendCounter);
 
+    // Counter INSIDE encryption (confirmed from decompiled r4.java line 1087-1093)
     const toEncrypt = concatBuffers(counterBytes, plaintext);
+    const ptHex = Array.from(toEncrypt.slice(0, 20)).map(b => b.toString(16).padStart(2, '0')).join(' ');
+    console.log(`[Crypto] Encrypting ${toEncrypt.length}b (counter=${this.sendCounter}): ${ptHex}...`);
+
     return this.chacha20Encrypt(toEncrypt);
   }
 
@@ -172,9 +209,9 @@ export class PlaudCrypto {
   async decrypt(ciphertext: Uint8Array): Promise<Uint8Array> {
     if (!this.keys) return ciphertext;
 
+    // Entire blob is encrypted; counter is first 4 bytes of decrypted data
     const decrypted = await this.chacha20Decrypt(ciphertext);
 
-    // Verify and strip sequence counter
     const counter =
       decrypted[0] |
       (decrypted[1] << 8) |

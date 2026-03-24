@@ -16,9 +16,7 @@ export interface PlaudAuthState {
   region: 'US' | 'EU';
 }
 
-// TODO: Remove hardcoded token — replace with login screen
-let cachedToken: string | null =
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIzM2JlNDQ5MDU3ZGE0YjkxODA2MTQ3ZjkyOGI5YmMyZiIsImF1ZCI6IiIsImV4cCI6MTgwMDIwNzYwMywiaWF0IjoxNzc0Mjg3NjAzLCJjbGllbnRfaWQiOiJ3ZWIiLCJyZWdpb24iOiJhd3M6ZXUtY2VudHJhbC0xIn0.dGBnVgjLsd_y5r7JvcQv57h1DlaQsUWGrkASyOgiLp8';
+let cachedToken: string | null = null;
 let cachedRegion: 'US' | 'EU' = 'EU';
 
 function getBaseUrl(): string {

@@ -170,13 +170,12 @@ export function buildGetStorageInfoPacket(): Uint8Array {
 /**
  * Build a pre-handshake chunk packet (0xFE10/0xFE20 for SN, 0xFE12 for RSA pubkey).
  * Data is sent in 100-byte chunks.
- * 
- * Packet structure (matches si.d0.java):
- * - Byte 0: Type (0x01)
- * - Bytes 1-2: Command ID (uint16 LE, e.g., 0xFE12)
- * - Byte 3: Chunk index
- * - Byte 4: Total chunks
- * - Bytes 5+: Data (up to 100 bytes)
+ *
+ * Packet structure (from decompiled si/c0.java, si/d0.java):
+ * - Bytes 0-1: Opcode (uint16 LE) — NO 0x01 type prefix!
+ * - Byte 2: totalChunks
+ * - Byte 3: chunkIndex
+ * - Bytes 4+: Data (up to 100 bytes)
  */
 export function buildPreHandshakeChunk(
   cmdId: number,
@@ -184,11 +183,11 @@ export function buildPreHandshakeChunk(
   chunkIndex: number,
   chunkData: Uint8Array,
 ): Uint8Array {
-  const payload = concatBuffers(
-    new Uint8Array([chunkIndex, totalChunks]), // Bytes 3-4: index first, then total
-    chunkData,                                 // Bytes 5+: data
-  );
-  return buildCommandPacket(cmdId, payload);
+  const header = new Uint8Array(4);
+  writeUint16LE(header, 0, cmdId);
+  header[2] = totalChunks;
+  header[3] = chunkIndex;
+  return concatBuffers(header, chunkData);
 }
 
 /**

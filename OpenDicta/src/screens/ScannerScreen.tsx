@@ -14,9 +14,8 @@ import {theme} from '../theme/theme';
 import {PlaudBleManager} from '../ble/PlaudBleManager';
 import {useDeviceStore} from '../store/useDeviceStore';
 import {generateId} from '../utils/formatters';
-import {PlaudAPI} from '../plaud-sdk/PlaudAPI';
+import {ConnectionManager} from '../ble/ConnectionManager';
 import type {Device} from '../models/Device';
-import forge from 'node-forge';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Scanner'>;
 
@@ -91,57 +90,11 @@ export function ScannerScreen({navigation}: Props) {
       setConnectionState('connecting');
       navigation.goBack();
 
-      // Actually initiate the BLE connection and handshake
+      // Initiate BLE connection via ConnectionManager (handles caching)
       try {
-        // For v20+ devices, get SN signature and generate RSA keys
-        let snSignature: string | undefined;
-        let rsaPublicKey: string | undefined;
-        let rsaPrivateKey: string | undefined;
-
-        if (scanned.portVersion >= 20 && scanned.serialNumber) {
-          // Generate RSA key pair FIRST (needed for sn-sign API)
-          try {
-            console.log('[BLE] Generating RSA key pair...');
-            const keypair = forge.pki.rsa.generateKeyPair({bits: 2048});
-            rsaPublicKey = forge.pki.publicKeyToPem(keypair.publicKey);
-            rsaPrivateKey = forge.pki.privateKeyToPem(keypair.privateKey);
-            console.log('[BLE] Generated RSA key pair');
-          } catch (err: any) {
-            console.error('[BLE] RSA key gen failed:', err.message);
-          }
-
-          // Get SN signature (include RSA public key in the signing request)
-          console.log(`[BLE] Getting SN signature for ${scanned.serialNumber}`);
-          try {
-            snSignature = await PlaudAPI.getSnSignature(
-              scanned.serialNumber,
-              rsaPublicKey,
-            );
-            console.log('[BLE] Got SN signature');
-          } catch (err: any) {
-            console.warn('[BLE] SN signature failed:', err.message);
-          }
-        }
-
-        const connection = await PlaudBleManager.connect(scanned.id);
-        connection.setStateChangeHandler(state => {
-          setConnectionState(state);
-        });
-        connection.setBatteryHandler(level => {
-          useDeviceStore.getState().setBatteryLevel(level);
-        });
-        const hsResponse = await connection.performFullHandshake(
-          bindToken,
-          scanned.portVersion,
-          snSignature,
-          rsaPublicKey,
-          rsaPrivateKey,
-          scanned.projectCode,
-        );
-        console.log('[BLE] Handshake complete:', JSON.stringify(hsResponse));
+        await ConnectionManager.connect(device);
       } catch (error: any) {
         console.error('[BLE] Connection failed:', error.message);
-        setConnectionState('disconnected');
       }
     },
     [addPairedDevice, setConnectedDevice, setConnectionState, navigation],

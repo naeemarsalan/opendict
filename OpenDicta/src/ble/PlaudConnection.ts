@@ -211,21 +211,33 @@ export class PlaudConnection {
   }
 
   private processNotification(data: Uint8Array): void {
+    if (data.length < 2) return;
+
+    // Pre-handshake responses have opcode directly at bytes 0-1 (no 0x01 type prefix)
+    const rawOpcode = readUint16LE(data, 0);
+    if (rawOpcode === CMD.PRE_HANDSHAKE_CNF || rawOpcode === CMD.SEND_RSA_PUBKEY ||
+        rawOpcode === CMD.PRE_HANDSHAKE || rawOpcode === CMD.PRE_HANDSHAKE_NEW) {
+      console.log(`[BLE DEBUG] Pre-handshake response opcode 0x${rawOpcode.toString(16)}`);
+      const handler = this.commandQueue.get(rawOpcode);
+      if (handler) {
+        if (!handler.streaming) {
+          this.commandQueue.delete(rawOpcode);
+        }
+        handler.resolve(data);
+      }
+      return;
+    }
+
+    // Regular command/data packets have 0x01 type prefix
     const packetType = parsePacketType(data);
 
     if (packetType === PACKET_TYPE.FILE_DATA) {
-      // File data packet — forward to file sync handler
       this.fileDataHandler?.(data);
       return;
     }
 
     if (packetType === PACKET_TYPE.COMMAND) {
       const cmdId = parseCommandId(data);
-      // Route pre-handshake RSA response (0xFE12) to fileDataHandler if set
-      if (cmdId === CMD.SEND_RSA_PUBKEY && this.fileDataHandler) {
-        this.fileDataHandler(data);
-        return;
-      }
       const handler = this.commandQueue.get(cmdId);
       if (handler) {
         console.log(`[BLE DEBUG] Found handler for cmd 0x${cmdId.toString(16)}`);

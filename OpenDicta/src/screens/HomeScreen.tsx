@@ -1,4 +1,4 @@
-import React, {useCallback} from 'react';
+import React, {useCallback, useState} from 'react';
 import {
   View,
   Text,
@@ -7,6 +7,8 @@ import {
   StyleSheet,
   SafeAreaView,
   StatusBar,
+  Alert,
+  ActivityIndicator,
 } from 'react-native';
 import type {NativeStackScreenProps} from '@react-navigation/native-stack';
 import type {RootStackParamList} from '../navigation/RootNavigator';
@@ -15,6 +17,9 @@ import {useDeviceStore} from '../store/useDeviceStore';
 import {useRecordingsStore} from '../store/useRecordingsStore';
 import {DeviceCard} from '../components/DeviceCard';
 import {RecordingListItem} from '../components/RecordingListItem';
+import {PlaudFileSync} from '../ble/PlaudFileSync';
+import {ConnectionManager} from '../ble/ConnectionManager';
+import type {FileListEntry} from '../ble/PacketParser';
 import type {Recording} from '../models/Recording';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Home'>;
@@ -22,10 +27,53 @@ type Props = NativeStackScreenProps<RootStackParamList, 'Home'>;
 export function HomeScreen({navigation}: Props) {
   const {connectedDevice, connectionState, batteryLevel} = useDeviceStore();
   const {recordings} = useRecordingsStore();
+  const [deviceFiles, setDeviceFiles] = useState<FileListEntry[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<string | null>(null);
 
   const sortedRecordings = [...recordings].sort(
     (a, b) => b.createdAt - a.createdAt,
   );
+
+  const handleFetchFiles = useCallback(async () => {
+    setSyncing(true);
+    try {
+      console.log('[Sync] Fetching file list...');
+      const files = await PlaudFileSync.getFileList(0);
+      console.log(`[Sync] Found ${files.length} files:`, JSON.stringify(files));
+      setDeviceFiles(files);
+      if (files.length === 0) {
+        Alert.alert('No Files', 'No recordings found on device');
+      }
+    } catch (err: any) {
+      console.error('[Sync] File list error:', err.message);
+      Alert.alert('Error', err.message);
+    }
+    setSyncing(false);
+  }, []);
+
+  const handleDownloadFile = useCallback(async (file: FileListEntry) => {
+    try {
+      setDownloadProgress('Starting...');
+      console.log(`[Sync] Downloading file index=${file.fileIndex} type=${file.fileType} size=${file.fileSize}`);
+      const path = await PlaudFileSync.downloadFile(
+        `recording_${file.timestamp}`,
+        file.fileIndex,
+        file.fileType,
+        (progress, bytes) => {
+          const pct = Math.round(progress * 100);
+          setDownloadProgress(`${pct}% (${bytes}/${file.fileSize})`);
+        },
+      );
+      setDownloadProgress(null);
+      console.log(`[Sync] Downloaded to: ${path}`);
+      Alert.alert('Downloaded', `Saved to: ${path}`);
+    } catch (err: any) {
+      setDownloadProgress(null);
+      console.error('[Sync] Download error:', err.message);
+      Alert.alert('Download Error', err.message);
+    }
+  }, []);
 
   const handleRecordingPress = useCallback(
     (recording: Recording) => {
@@ -60,11 +108,26 @@ export function HomeScreen({navigation}: Props) {
         </View>
 
         {connectedDevice ? (
-          <DeviceCard
-            name={connectedDevice.name}
-            connectionState={connectionState}
-            batteryLevel={batteryLevel}
-          />
+          <>
+            <DeviceCard
+              name={connectedDevice.name}
+              connectionState={connectionState}
+              batteryLevel={batteryLevel}
+            />
+            {connectionState === 'disconnected' && (
+              <TouchableOpacity
+                style={styles.syncButton}
+                onPress={async () => {
+                  try {
+                    await ConnectionManager.reconnect();
+                  } catch (err: any) {
+                    Alert.alert('Reconnect Failed', err.message);
+                  }
+                }}>
+                <Text style={styles.syncButtonText}>Reconnect</Text>
+              </TouchableOpacity>
+            )}
+          </>
         ) : (
           <View style={styles.noDevice}>
             <Text style={styles.noDeviceText}>No device connected</Text>
@@ -79,6 +142,57 @@ export function HomeScreen({navigation}: Props) {
           onPress={() => navigation.navigate('Scanner')}>
           <Text style={styles.addButtonText}>+</Text>
         </TouchableOpacity>
+
+        {connectionState === 'connected' && (
+          <TouchableOpacity
+            style={styles.syncButton}
+            onPress={handleFetchFiles}
+            disabled={syncing}>
+            {syncing ? (
+              <ActivityIndicator color={theme.colors.text} size="small" />
+            ) : (
+              <Text style={styles.syncButtonText}>Fetch Files from Device</Text>
+            )}
+          </TouchableOpacity>
+        )}
+
+        {downloadProgress && (
+          <View style={styles.progressRow}>
+            <ActivityIndicator color={theme.colors.primary} size="small" />
+            <Text style={styles.progressText}>{downloadProgress}</Text>
+          </View>
+        )}
+
+        {deviceFiles.length > 0 && (
+          <>
+            <Text style={styles.sectionTitle}>ON DEVICE ({deviceFiles.length})</Text>
+            <FlatList
+              data={deviceFiles}
+              keyExtractor={item => `${item.fileType}-${item.fileIndex}`}
+              renderItem={({item}) => {
+                const date = new Date(item.timestamp * 1000);
+                const sizeKB = Math.round(item.fileSize / 1024);
+                return (
+                  <TouchableOpacity
+                    style={styles.fileItem}
+                    onPress={() => handleDownloadFile(item)}>
+                    <View>
+                      <Text style={styles.fileName}>
+                        Recording {item.fileIndex + 1}
+                      </Text>
+                      <Text style={styles.fileMeta}>
+                        {date.toLocaleDateString()} {date.toLocaleTimeString()} - {sizeKB} KB
+                      </Text>
+                    </View>
+                    <Text style={styles.downloadIcon}>↓</Text>
+                  </TouchableOpacity>
+                );
+              }}
+              showsVerticalScrollIndicator={false}
+              style={{maxHeight: 300}}
+            />
+          </>
+        )}
 
         <Text style={styles.sectionTitle}>RECENT RECORDINGS</Text>
 
@@ -185,5 +299,51 @@ const styles = StyleSheet.create({
     color: theme.colors.textTertiary,
     fontSize: theme.fontSize.sm,
     marginTop: theme.spacing.xs,
+  },
+  syncButton: {
+    backgroundColor: theme.colors.primary,
+    borderRadius: theme.borderRadius.sm,
+    paddingVertical: theme.spacing.md,
+    alignItems: 'center',
+    marginBottom: theme.spacing.md,
+  },
+  syncButtonText: {
+    color: theme.colors.text,
+    fontSize: theme.fontSize.md,
+    fontWeight: '600',
+  },
+  progressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: theme.spacing.sm,
+    marginBottom: theme.spacing.sm,
+  },
+  progressText: {
+    color: theme.colors.textSecondary,
+    fontSize: theme.fontSize.sm,
+    marginLeft: theme.spacing.sm,
+  },
+  fileItem: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    backgroundColor: theme.colors.surface,
+    borderRadius: theme.borderRadius.sm,
+    padding: theme.spacing.md,
+    marginBottom: theme.spacing.sm,
+  },
+  fileName: {
+    color: theme.colors.text,
+    fontSize: theme.fontSize.md,
+    fontWeight: '600',
+  },
+  fileMeta: {
+    color: theme.colors.textSecondary,
+    fontSize: theme.fontSize.sm,
+    marginTop: 2,
+  },
+  downloadIcon: {
+    color: theme.colors.primary,
+    fontSize: theme.fontSize.xl,
   },
 });

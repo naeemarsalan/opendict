@@ -98,8 +98,7 @@ export function parseSsnResponse(data: Uint8Array): string {
   while (end < Math.min(data.length, 58) && data[end] !== 0) {
     end++;
   }
-  const decoder = new TextDecoder('ascii');
-  return decoder.decode(data.slice(3, end));
+  return Array.from(data.slice(3, end)).map(b => String.fromCharCode(b)).join('');
 }
 
 // --- File Data Packet ---
